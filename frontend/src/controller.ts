@@ -165,26 +165,37 @@ export class UploadController {
   }
 
   async resume(): Promise<void> {
-    if (!this.paused || !this.uploadId) return
+    if (!this.uploadId || (this.phase !== "paused" && this.phase !== "failed")) return
     const task = this.task
     this.paused = false
     const status = await this.api.get(this.uploadId)
     if (task !== this.task) return
-    this.applyStatus(status)
-    if (status.status === "completed") return
+    if (status.status === "completed" && status.file) {
+      this.phase = "completed"
+      this.fileId = status.file.id
+      this.message = "上传成功"
+      this.emit()
+      return
+    }
     if (status.status === "failed") {
-      this.fail("上传失败")
+      this.fail("校验失败")
       return
     }
     if (status.status === "merging") {
       await this.pollMerge(task)
       return
     }
+    this.applyReceived(status.received)
+    this.attempts.clear()
+    this.deferredRetry.clear()
+    this.pendingTimers = 0
+    this.completeSent = false
+    this.followUpUsed = false
+    for (let index = 0; index < chunkCount(this.size); index++) {
+      if (!this.confirmed.has(index)) this.chunkStatus.set(index, "pending")
+    }
     this.phase = "uploading"
     this.message = "正在上传"
-    const retry = [...this.deferredRetry]
-    this.deferredRetry.clear()
-    for (const index of retry) this.launch(index)
     this.emit()
     await this.pump()
   }
@@ -287,8 +298,10 @@ export class UploadController {
         this.deferredRetry.add(index)
         return
       }
+      // Why: launching here ignores chunks already in flight and can exceed concurrency.
       this.attempts.set(index, attempt + 1)
-      this.launch(index)
+      this.chunkStatus.set(index, "pending")
+      await this.pump()
       return
     }
     if (!this.paused && this.phase === "uploading") await this.pump()
@@ -304,9 +317,11 @@ export class UploadController {
     }
     if (!isRetryable(error) || attempt >= 8) {
       this.chunkStatus.set(index, "failed")
-      this.fail(error instanceof ApiError ? error.code : "上传失败")
+      const detail = error instanceof ApiError ? `${error.status} ${error.code}` : "上传失败"
+      this.fail(detail)
       return 0
     }
+    if (error instanceof ApiError) this.message = `${error.status} ${error.code}`
     const retryAfter = error instanceof ApiError ? error.retryAfterSeconds ?? 0 : 0
     const backoff = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)]
     return Math.max(backoff, retryAfter * 1000)

@@ -94,13 +94,14 @@ async function request(fetchImpl: typeof fetch, method: string, url: string, bod
     throw new ApiError(0, "network")
   }
   if (!response.ok) {
-    let code = "internal_error"
+    let code = "http_error"
     try {
       const parsed = asRecord(await response.json())
       const error = asRecord(parsed.error)
       if (typeof error.code === "string") code = error.code
     } catch {
-      code = "internal_error"
+      // Keep the real status. A proxy 502 must not look like a backend 500.
+      code = "http_error"
     }
     const retryAfter = Number(response.headers.get("Retry-After"))
     throw new ApiError(response.status, code, Number.isFinite(retryAfter) ? retryAfter : undefined)

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"io"
 	"math/big"
 	"net/http"
 	"os"
@@ -175,10 +176,6 @@ func (h *Handler) putChunk(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_chunk", "分片编号或长度不符合布局")
 		return
 	}
-	if r.Header.Get("X-Debug-Fail") == "true" || h.injectFailure() {
-		writeError(w, http.StatusServiceUnavailable, "injected_failure", "调试设置使这次分片失败")
-		return
-	}
 	if r.ContentLength < 0 {
 		writeError(w, http.StatusBadRequest, "invalid_chunk", "缺少 Content-Length")
 		return
@@ -199,6 +196,13 @@ func (h *Handler) putChunk(w http.ResponseWriter, r *http.Request) {
 	defer h.release(uploadID)
 	if !h.enoughSpace(want + h.reserve) {
 		writeError(w, http.StatusInsufficientStorage, "insufficient_storage", "磁盘可用空间不足")
+		return
+	}
+	// Why: returning before the body is consumed makes the Vite proxy write into
+	// a closed upstream socket (EPIPE) and surface a 502 instead of this 503.
+	if r.Header.Get("X-Debug-Fail") == "true" || h.injectFailure() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, want))
+		writeError(w, http.StatusServiceUnavailable, "injected_failure", "调试设置使这次分片失败")
 		return
 	}
 	duplicate, err := h.up.PutChunk(uploadID, index, r.Body)

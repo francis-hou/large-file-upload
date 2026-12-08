@@ -139,6 +139,89 @@ describe("upload controller", () => {
     expect(stops).toContain("two.bin")
   })
 
+  it("succeeds automatically after the first injected failures", async () => {
+    const api = fakeApi()
+    let calls = 0
+    api.putImpl = async () => {
+      calls++
+      if (calls <= 2) throw new ApiError(503, "injected_failure")
+      return { duplicate: false }
+    }
+    const clock = new ManualClock()
+    const controller = new UploadController(api, doneHasher(), clock)
+    await controller.select(fileOf(4))
+    const pending = controller.start()
+    await settle()
+    await clock.advance(200)
+    await settle()
+    await clock.advance(400)
+    await settle()
+    await until(controller, "completed")
+    await pending
+    expect(calls).toBe(3)
+    expect(api.completes).toBe(1)
+  })
+
+  it("stops after nine failures and resumes only the missing chunk", async () => {
+    const api = fakeApi()
+    let calls = 0
+    api.putImpl = async () => {
+      calls++
+      if (calls <= 9) throw new ApiError(503, "injected_failure")
+      return { duplicate: false }
+    }
+    const clock = new ManualClock()
+    const controller = new UploadController(api, doneHasher(), clock)
+    await controller.select(fileOf(4))
+    const pending = controller.start()
+    await settle()
+    for (let i = 0; i < 8; i++) {
+      await clock.advance(2000)
+      await settle()
+    }
+    await until(controller, "failed")
+    await pending
+    expect(calls).toBe(9)
+    expect(controller.snapshot().message).toContain("503")
+    await controller.resume()
+    await until(controller, "completed")
+    expect(calls).toBe(10)
+    expect(api.completes).toBe(1)
+  })
+
+  it("does not exceed concurrency when a retry becomes ready", async () => {
+    const api = fakeApi()
+    let calls = 0
+    const gates = [defer<{ duplicate: boolean }>(), defer<{ duplicate: boolean }>(), defer<{ duplicate: boolean }>()]
+    api.putImpl = () => {
+      calls++
+      if (calls === 1) throw new ApiError(503, "injected_failure")
+      return gates[calls - 2].promise
+    }
+    const clock = new ManualClock()
+    const controller = new UploadController(api, doneHasher(), clock)
+    let maxInFlight = 0
+    controller.subscribe((snapshot) => {
+      maxInFlight = Math.max(maxInFlight, snapshot.inFlight)
+    })
+    controller.setConcurrency(2)
+    await controller.select(fileOf(CHUNK_SIZE * 3))
+    const pending = controller.start()
+    await settle()
+    await clock.advance(200)
+    await settle()
+    expect(maxInFlight).toBeLessThanOrEqual(2)
+    expect(calls).toBe(3)
+    gates[0].resolve({ duplicate: false })
+    gates[1].resolve({ duplicate: false })
+    await untilCount(() => calls, 4)
+    expect(maxInFlight).toBeLessThanOrEqual(2)
+    gates[2].resolve({ duplicate: false })
+    await pending
+    await until(controller, "completed")
+    expect(maxInFlight).toBeLessThanOrEqual(2)
+  })
+
   it("keeps the concurrency between 1 and 6 and does not abort in-flight work", async () => {
     const api = fakeApi()
     const gates = [defer<{ duplicate: boolean }>(), defer<{ duplicate: boolean }>(), defer<{ duplicate: boolean }>()]
@@ -278,6 +361,10 @@ function defer<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
 async function flush(): Promise<void> {
   await Promise.resolve()
   await Promise.resolve()
+}
+
+async function settle(): Promise<void> {
+  for (let i = 0; i < 8; i++) await flush()
 }
 
 async function until(controller: UploadController, phase: string): Promise<void> {

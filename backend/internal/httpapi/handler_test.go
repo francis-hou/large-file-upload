@@ -307,6 +307,28 @@ func (s *signalReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+func TestDebugFailDrainsBodyAndDoesNotStoreChunk(t *testing.T) {
+	h := newHandler(t, Options{})
+	const size = 5 * 1024 * 1024
+	body := bytes.Repeat([]byte{7}, size)
+	sum := shaHex(body)
+	created := h.json(t, http.MethodPost, "/api/uploads", map[string]any{
+		"fileName": "five.bin",
+		"size":     size,
+		"sha256":   sum,
+	}, http.StatusOK)
+	uploadID := created["uploadId"].(string)
+	rec := h.raw(t, http.MethodPut, "/api/uploads/"+uploadID+"/chunks/0", body, int64(size), map[string]string{"X-Debug-Fail": "true"}, http.StatusServiceUnavailable)
+	if codeOf(t, rec) != "injected_failure" {
+		t.Fatalf("code = %s", codeOf(t, rec))
+	}
+	status := h.json(t, http.MethodGet, "/api/uploads/"+uploadID, nil, http.StatusOK)
+	received, _ := status["received"].([]any)
+	if len(received) != 0 {
+		t.Fatalf("received = %#v", status["received"])
+	}
+}
+
 func TestDebugDisabledOption(t *testing.T) {
 	root := t.TempDir()
 	st, err := store.Open(root)
