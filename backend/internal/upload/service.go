@@ -29,7 +29,13 @@ var (
 	ErrNotFound = errors.New("upload: not found")
 	// ErrInvalid means the identity or chunk bytes cannot be accepted.
 	ErrInvalid = errors.New("upload: invalid")
+	// ErrIncomplete means some chunk indexes are still missing.
+	ErrIncomplete = errors.New("upload: incomplete")
+	// ErrVerify means the assembled bytes do not match the session identity.
+	ErrVerify = errors.New("upload: verification failed")
 )
+
+const defaultMergeTimeout = 5 * time.Minute
 
 // Outcome is the initialization result.
 type Outcome string
@@ -48,15 +54,24 @@ type BeginResult struct {
 
 // Service is the in-process upload coordinator for one store.
 type Service struct {
-	st         *store.Store
-	gate       sync.Mutex
-	generation uint64
-	clearing   bool
-	active     atomic.Int64
-	byIdentity map[string]string
-	locks      map[string]*sync.Mutex
+	st           *store.Store
+	gate         sync.Mutex
+	generation   uint64
+	clearing     bool
+	active       atomic.Int64
+	byIdentity   map[string]string
+	locks        map[string]*sync.Mutex
+	merges       map[string]*mergeCall
+	mergeTimeout time.Duration
+	onMerging    func()
 	// persist is store.SaveSession unless a test replaces it.
 	persist func(store.Session) error
+}
+
+type mergeCall struct {
+	done chan struct{}
+	file store.Published
+	err  error
 }
 
 // New rebuilds the identity index from committed sessions.
@@ -65,6 +80,7 @@ func New(st *store.Store) (*Service, error) {
 		st:         st,
 		byIdentity: make(map[string]string),
 		locks:      make(map[string]*sync.Mutex),
+		merges:     make(map[string]*mergeCall),
 	}
 	s.persist = st.SaveSession
 	sessions, err := st.ListSessions()
