@@ -1,6 +1,6 @@
 # 大文件断点续传 Demo
 
-当前状态：需求 v0.2-draft、设计 v0.3-draft、契约 v0.3.0-draft 和任务规划 v0.1-draft 已写好。Gate 1 批准前不写业务代码，未安装依赖。
+当前状态：需求、设计和契约已批准。任务拆分见 `docs/tasks.md` v0.2-draft。尚未安装依赖，也尚未写业务代码。
 
 仓库：<https://github.com/francis-hou/large-file-upload>（私有）
 
