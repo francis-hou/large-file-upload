@@ -1,12 +1,12 @@
 # 设计与规划文档
 
-本目录尚无已批准需求、技术设计或接口契约。`requirements.md` 现为 v0.2-draft，已吸收评审意见，批准前不得作为实现、测试或接口基线。
+需求 v0.2-draft 已进入设计和任务规划。`design.md` 为 v0.3-draft，`api.yaml` 为 v0.3.0-draft，`tasks.md` 为 v0.1-draft。Gate 1 批准前不能作为实现或测试基线。
 
 | 文件 | 内容 |
 | --- | --- |
-| requirements.md | 需求草案 v0.2-draft（未批准）：范围、业务规则、验收标准；持久化与依赖版本留给设计 |
-| design.md | 尚未创建。技术方案、备选、风险、验证依据及决策记录 |
-| tasks.md | 尚未创建。任务 ID、依赖、范围、验证方式、审批与进度 |
-| api.yaml | 尚未创建。经评审的 OpenAPI YAML 接口契约 |
+| requirements.md | 需求 v0.2-draft |
+| design.md | 技术设计草案 v0.3-draft |
+| tasks.md | 任务规划草案 v0.1-draft。批准前不写业务代码 |
+| api.yaml | OpenAPI 契约草案 v0.3.0-draft |
 
 不要将草案、空模板或未确认接口作为正式基线。审批记录须关联明确的版本和范围。

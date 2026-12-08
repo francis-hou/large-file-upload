@@ -1,0 +1,853 @@
+openapi: 3.0.3
+info:
+  title: Large File Upload Demo API
+  version: 0.3.0-draft
+  description: |
+    本机大文件断点续传 Demo 的 HTTP 契约草案。未批准前不是实现基线。
+    行为说明见 docs/design.md v0.3-draft，需求见 docs/requirements.md v0.2-draft。
+    调试接口只在 127.0.0.1 上提供。
+
+    服务只监听 127.0.0.1，无认证。调用方可以访问该实例上的上传会话和已发布文件。
+    二进制分片使用 application/octet-stream，长度单位是字节。
+    SHA-256 使用 64 位小写十六进制。文件身份是 SHA-256 加字节数，与分片布局无关。
+servers:
+  - url: http://127.0.0.1:8080
+    description: 本机 Demo。页面经 Vite 代理访问 /api，不另开 CORS。
+tags:
+  - name: uploads
+    description: 初始化、查询、分片和完成。
+  - name: files
+    description: 已发布文件下载。
+  - name: debug
+    description: 仅供本机演示的失败注入、限速和清空。
+paths:
+  /api/uploads:
+    post:
+      tags: [uploads]
+      operationId: createOrResumeUpload
+      summary: 按文件身份秒传、复用未完成会话或创建会话
+      description: |
+        同一 SHA-256 和字节数最多对应一个未完成会话。重复调用返回同一个 uploadId。
+        会话正在 merging 时返回 resumed，status 为 merging。客户端等待合并结果，不创建新会话，也不重传分片。
+        已有长度一致的发布文件，或仍有效的 completed 会话记录时，返回 instant，不传输正文，也不重读全文件计算哈希。
+        发布文件缺失或长度不符时移出服务范围，不返回 instant。校验失败的旧会话会被替换为新会话。
+        并发调用由服务端串行到同一个结果。清空进行中返回 409 busy，不创建会话。
+        磁盘空间不足以容纳剩余分片、一份组装结果和 1 GiB 保留空间时拒绝创建。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UploadInitRequest'
+            example:
+              fileName: demo.bin
+              size: 10485760
+              sha256: 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+      responses:
+        '200':
+          description: 已创建、已复用未完成会话，或秒传成功。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadInitResponse'
+              examples:
+                created:
+                  summary: 新会话
+                  value:
+                    result: created
+                    uploadId: 0123456789abcdef0123456789abcdef
+                    status: uploading
+                    fileName: demo.bin
+                    size: 10485760
+                    sha256: 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+                    chunkSize: 5242880
+                    chunkCount: 2
+                    received: []
+                resumed:
+                  summary: 复用正在上传的会话
+                  value:
+                    result: resumed
+                    uploadId: 0123456789abcdef0123456789abcdef
+                    status: uploading
+                    fileName: demo.bin
+                    size: 10485760
+                    sha256: 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+                    chunkSize: 5242880
+                    chunkCount: 2
+                    received: [0]
+                merging:
+                  summary: 复用正在合并的会话
+                  value:
+                    result: resumed
+                    uploadId: 0123456789abcdef0123456789abcdef
+                    status: merging
+                    fileName: demo.bin
+                    size: 10485760
+                    sha256: 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+                    chunkSize: 5242880
+                    chunkCount: 2
+                    received: [0, 1]
+                instant:
+                  summary: 已发布且长度一致
+                  value:
+                    result: instant
+                    status: completed
+                    fileName: demo.bin
+                    size: 10485760
+                    sha256: 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+                    file:
+                      id: 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824_10485760
+                      fileName: demo.bin
+                      size: 10485760
+                      sha256: 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '507':
+          $ref: '#/components/responses/InsufficientStorage'
+
+  /api/uploads/{uploadId}:
+    get:
+      tags: [uploads]
+      operationId: getUpload
+      summary: 查询服务端已确认的分片
+      description: |
+        用于刷新后的核对，以及分片或完成响应丢失后的恢复。
+        已确认编号以已提交的元数据为准。客户端不得用本地发送记录代替这个结果。
+        完成请求丢失或超时后只通过本接口恢复，不紧循环查询。merging 时最多每 2 秒查询一次，总等待不超过 5 分钟。
+      parameters:
+        - $ref: '#/components/parameters/UploadId'
+      responses:
+        '200':
+          description: |
+            会话仍在。failed 表示最终校验已失败，received 为空，不能续传这些分片。
+            completed 表示发布已完成且完成记录仍在；重复查询返回同一结果。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadStatusResponse'
+              example:
+                uploadId: 0123456789abcdef0123456789abcdef
+                status: uploading
+                fileName: demo.bin
+                size: 10485760
+                sha256: 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+                chunkSize: 5242880
+                chunkCount: 2
+                received: [0]
+        '404':
+          $ref: '#/components/responses/UploadNotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/uploads/{uploadId}/chunks/{index}:
+    put:
+      tags: [uploads]
+      operationId: putChunk
+      summary: 上传一个分片
+      description: |
+        请求体是该分片的原始字节，不是 Base64。Content-Length 必须等于该编号的应得长度。
+        编号从 0 开始。除最后一片外，每片 5242880 字节；最后一片为剩余字节。
+        每次请求使用独立临时文件。提交时在锁内重新检查会话状态和正式分片：相同字节返回 200，不同字节返回 409 且不覆盖。
+        正式分片已替换但元数据尚未替换成功时不返回 200，并删除该未确认分片。启动时也删除未写入元数据的正式分片，不把它们补成已确认。
+        会话已进入合并、已校验失败、已完成或已删除时拒绝写入。清空进行中，或请求世代已落后于清空，返回 409 busy，不再写入。
+        只有分片文件和会话元数据都提交成功后才返回 200。客户端超时为 60 秒。响应丢失或超时后先查询一次，再决定是否占用重试次数。
+        全局同时处理的分片请求不超过 16 个，单个会话不超过 6 个。429 带 Retry-After 秒数，客户端不早于该时间重试。
+        调试失败率或 X-Debug-Fail 在写入前生效，失败尝试不会成为有效分片。
+        限速打开时，成功提交后延迟 2 秒再返回。
+      parameters:
+        - $ref: '#/components/parameters/UploadId'
+        - $ref: '#/components/parameters/ChunkIndex'
+        - $ref: '#/components/parameters/DebugFail'
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: 分片已确认。duplicate 为 true 表示这次是相同内容的重放。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChunkResponse'
+              example:
+                uploadId: 0123456789abcdef0123456789abcdef
+                index: 0
+                duplicate: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/UploadNotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/InjectedFailure'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '507':
+          $ref: '#/components/responses/InsufficientStorage'
+
+  /api/uploads/{uploadId}/complete:
+    post:
+      tags: [uploads]
+      operationId: completeUpload
+      summary: 合并、校验并发布
+      description: |
+        同一会话同时只有一个合并，其他完成请求等待同一次结果。
+        分片不齐时不发布。摘要或长度不匹配时删除本次组装和该会话分片，会话变为 failed。
+        读写错误、磁盘满或超过 5 分钟时删除组装临时文件，会话退回 uploading，返回 500，不停留在 merging。
+        发布成功后删除临时分片，保留不含分片字节的 completed 会话记录和一个已发布文件。
+        对同一个 uploadId 再次完成，且发布文件长度仍一致时，返回同一个成功结果，不要求先收到 404 再初始化。
+        uploadId 不存在或已被清空时返回 404。磁盘不足以组装时保持已确认分片，不发布。
+        清空进行中返回 409 busy，不开始合并。客户端超时为 5 分钟。丢失或超时后只按状态查询恢复，不连续重试完成请求。
+      parameters:
+        - $ref: '#/components/parameters/UploadId'
+      responses:
+        '200':
+          description: 发布完成。重复完成或等待同一次合并的请求返回同一个已发布文件。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompleteResponse'
+              example:
+                status: completed
+                file:
+                  id: 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824_10485760
+                  fileName: demo.bin
+                  size: 10485760
+                  sha256: 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+        '404':
+          $ref: '#/components/responses/UploadNotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          description: 最终 SHA-256 或长度与会话身份不一致。该会话分片已失效。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: verification_failed
+                  message: 组装结果与文件身份不一致，需要重新上传。
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '507':
+          $ref: '#/components/responses/InsufficientStorage'
+
+  /api/files/{fileId}:
+    get:
+      tags: [files]
+      operationId: downloadFile
+      summary: 下载已发布文件
+      description: |
+        使用 Go 标准库 http.ServeContent 处理完整下载和 HTTP Range。
+        每个请求单独打开文件。只提供元数据存在且实际长度与元数据一致的文件。
+        未发布会话和长度不一致的记录不能通过此接口读取。
+        客户端一次下载最长等待 10 分钟，超时后不自动重试。
+        验收覆盖一个合法单区间和不可满足的区间。
+        多个区间不是本 Demo 的请求形式。若请求带有多个区间，ServeContent 可能返回 multipart/byteranges；页面不发送、也不解析这种响应。
+      parameters:
+        - $ref: '#/components/parameters/FileId'
+        - in: header
+          name: Range
+          required: false
+          schema:
+            type: string
+            example: bytes=0-1023
+      responses:
+        '200':
+          description: 完整文件。无 Range 或 Range 被标准库忽略时使用。
+          headers:
+            Accept-Ranges:
+              schema:
+                type: string
+                example: bytes
+              description: 固定为 bytes。
+            Content-Length:
+              schema:
+                type: integer
+                format: int64
+              description: 整个文件的字节数。
+            Content-Disposition:
+              schema:
+                type: string
+              description: 使用上传时保存的显示文件名，不使用客户端路径。
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '206':
+          description: 一个可满足的单区间。正文长度等于该区间长度。
+          headers:
+            Accept-Ranges:
+              schema:
+                type: string
+                example: bytes
+            Content-Length:
+              schema:
+                type: integer
+                format: int64
+              description: 本区间的字节数，不是整个文件的长度。
+            Content-Range:
+              schema:
+                type: string
+                example: bytes 0-1023/10485760
+              description: 形式为 bytes start-end/size。
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '404':
+          description: 没有有效发布文件。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: file_not_found
+                  message: 文件不存在或已不可用。
+        '416':
+          description: Range 不能满足。不返回完整文件正文。
+          headers:
+            Content-Range:
+              schema:
+                type: string
+                example: bytes */10485760
+              description: 标准库在区间不重叠时给出文件总长度。
+    head:
+      tags: [files]
+      operationId: headFile
+      summary: 读取已发布文件的响应头
+      description: 与 GET 使用同一套 ServeContent 行为，不返回正文。
+      parameters:
+        - $ref: '#/components/parameters/FileId'
+      responses:
+        '200':
+          description: 文件有效。
+        '404':
+          description: 没有有效发布文件。
+
+  /api/debug/settings:
+    get:
+      tags: [debug]
+      operationId: getDebugSettings
+      summary: 读取演示调试开关
+      responses:
+        '200':
+          description: 当前进程内设置。重启后恢复为失败率 0、限速关闭。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DebugSettings'
+              example:
+                failureRate: 0
+                slow: false
+    put:
+      tags: [debug]
+      operationId: putDebugSettings
+      summary: 更新失败率和限速
+      description: |
+        failureRate 是 0 到 100 的整数，表示后续每个未携带 X-Debug-Fail 的分片尝试被注入失败的百分比。
+        测试要得到可重复结果时使用 X-Debug-Fail，不依赖这个百分比。
+        slow 为 true 时，每个成功提交的分片在响应前额外等待 2 秒。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DebugSettings'
+            example:
+              failureRate: 30
+              slow: true
+      responses:
+        '200':
+          description: 更新后的设置。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DebugSettings'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /api/debug/reset:
+    post:
+      tags: [debug]
+      operationId: resetServerData
+      summary: 清空本服务数据目录中的会话和已发布文件
+      description: |
+        confirm 必须为 true。与创建会话、分片提交和开始合并互斥。
+        锁内发现已有写入、合并或清空时返回 409 busy，不开始删除。
+        一旦进入清空，随后到达的初始化、分片提交和合并都返回 409 busy，不能在检查之后插入。
+        只删除 data 目录中的上传数据，不删除目录之外的路径。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResetRequest'
+            example:
+              confirm: true
+      responses:
+        '200':
+          description: 已清空。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cleared]
+                properties:
+                  cleared:
+                    type: boolean
+                    enum: [true]
+              example:
+                cleared: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          description: 有写入或合并正在进行。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  code: busy
+                  message: 有上传正在写入或合并，稍后再清空。
+components:
+  parameters:
+    UploadId:
+      in: path
+      name: uploadId
+      required: true
+      schema:
+        type: string
+        pattern: '^[a-f0-9]{32}$'
+    ChunkIndex:
+      in: path
+      name: index
+      required: true
+      description: 从 0 开始，必须小于 chunkCount。
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 1023
+    FileId:
+      in: path
+      name: fileId
+      required: true
+      description: "形式为 {sha256}_{size}。size 为十进制字节数，范围 1 到 5368709120。"
+      schema:
+        type: string
+        pattern: '^[a-f0-9]{64}_[0-9]+$'
+    DebugFail:
+      in: header
+      name: X-Debug-Fail
+      required: false
+      description: 值为 true 时，这一次分片尝试必定失败且不写入有效分片。供测试得到可重复结果。
+      schema:
+        type: string
+        enum: ['true']
+  responses:
+    BadRequest:
+      description: 请求不合法。空文件、超限、摘要格式错误、分片编号或长度错误都属于此类。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            empty:
+              value:
+                error:
+                  code: empty_file
+                  message: 不接受空文件。
+            tooLarge:
+              value:
+                error:
+                  code: file_too_large
+                  message: 文件超过 5 GiB。
+            identity:
+              value:
+                error:
+                  code: invalid_identity
+                  message: SHA-256 必须是 64 位小写十六进制。
+            chunk:
+              value:
+                error:
+                  code: invalid_chunk
+                  message: 分片编号或长度不符合布局。
+    UploadNotFound:
+      description: 会话不存在。完成请求得到此响应时，客户端用同一身份重新初始化。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: upload_not_found
+              message: 上传会话不存在。
+    Conflict:
+      description: |
+        chunk_conflict：相同编号的内容不同，已确认字节保持不变。
+        upload_closed：会话正在合并、已经失败或已经完成，拒绝迟到的分片。
+        incomplete：完成时仍有缺失分片，不发布。
+        busy：调试清空与上传或合并冲突，不改已确认数据。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            chunkConflict:
+              value:
+                error:
+                  code: chunk_conflict
+                  message: 该分片已确认了不同内容。
+            closed:
+              value:
+                error:
+                  code: upload_closed
+                  message: 会话不再接收分片。
+            incomplete:
+              value:
+                error:
+                  code: incomplete
+                  message: 仍有分片未确认。
+            busy:
+              value:
+                error:
+                  code: busy
+                  message: 服务正在清空，当前不能开始上传或合并。
+    BodyTooLarge:
+      description: 请求体超过该分片的应得长度。不保留部分写入。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: body_too_large
+              message: 分片长度超出布局。
+    TooManyRequests:
+      description: |
+        超出全局或单个会话的分片并发限制。Retry-After 是秒数。
+        客户端下次尝试不早于该值和退避间隔中较晚的一个。
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+            example: 1
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: too_many_requests
+              message: 分片并发已达上限。
+    InjectedFailure:
+      description: 调试注入的可恢复失败。不产生有效分片。客户端可自动重试。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: injected_failure
+              message: 调试设置使这次分片失败。
+    InternalError:
+      description: |
+        未预期的读写或内部失败。合并中的此类失败会把会话退回 uploading。
+        分片：查询一次状态；未确认才可在剩余次数内重试。
+        完成：只按状态查询恢复，不连续调用 complete。
+        初始化：向用户显示错误，不自动循环创建会话。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: internal_error
+              message: 服务暂时不能完成这次请求。
+    InsufficientStorage:
+      description: 磁盘可用空间不足。不创建无效分片，也不发布半成品。客户端不要紧循环重试。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: insufficient_storage
+              message: 磁盘可用空间不足。
+  schemas:
+    UploadInitRequest:
+      type: object
+      additionalProperties: false
+      required: [fileName, size, sha256]
+      properties:
+        fileName:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: 只作为显示名和下载建议名。服务端去掉路径，不参与身份。
+        size:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 5368709120
+          description: 文件字节数。0 和大于 5 GiB 会被拒绝。
+        sha256:
+          type: string
+          pattern: '^[a-f0-9]{64}$'
+          description: 全文 SHA-256 的小写十六进制摘要。客户端声明不是完整性证明。
+    UploadInitResponse:
+      oneOf:
+        - $ref: '#/components/schemas/UploadCreated'
+        - $ref: '#/components/schemas/UploadResumed'
+        - $ref: '#/components/schemas/UploadInstant'
+      discriminator:
+        propertyName: result
+        mapping:
+          created: '#/components/schemas/UploadCreated'
+          resumed: '#/components/schemas/UploadResumed'
+          instant: '#/components/schemas/UploadInstant'
+    UploadCreated:
+      type: object
+      additionalProperties: false
+      required: [result, status, uploadId, fileName, size, sha256, chunkSize, chunkCount, received]
+      properties:
+        result:
+          type: string
+          enum: [created]
+        status:
+          type: string
+          enum: [uploading]
+        uploadId:
+          type: string
+          pattern: '^[a-f0-9]{32}$'
+        fileName:
+          type: string
+        size:
+          type: integer
+          format: int64
+        sha256:
+          type: string
+          pattern: '^[a-f0-9]{64}$'
+        chunkSize:
+          type: integer
+          enum: [5242880]
+        chunkCount:
+          type: integer
+          minimum: 1
+          maximum: 1024
+        received:
+          type: array
+          maxItems: 0
+          items:
+            type: integer
+    UploadResumed:
+      type: object
+      additionalProperties: false
+      required: [result, status, uploadId, fileName, size, sha256, chunkSize, chunkCount, received]
+      properties:
+        result:
+          type: string
+          enum: [resumed]
+        status:
+          type: string
+          enum: [uploading, merging]
+          description: merging 时客户端等待合并，不上传 received 之外的分片，也不新建会话。
+        uploadId:
+          type: string
+          pattern: '^[a-f0-9]{32}$'
+        fileName:
+          type: string
+        size:
+          type: integer
+          format: int64
+        sha256:
+          type: string
+          pattern: '^[a-f0-9]{64}$'
+        chunkSize:
+          type: integer
+          enum: [5242880]
+        chunkCount:
+          type: integer
+          minimum: 1
+          maximum: 1024
+        received:
+          type: array
+          description: 已确认编号，升序且不重复。
+          items:
+            type: integer
+            minimum: 0
+            maximum: 1023
+    UploadInstant:
+      type: object
+      additionalProperties: false
+      required: [result, status, fileName, size, sha256, file]
+      properties:
+        result:
+          type: string
+          enum: [instant]
+        status:
+          type: string
+          enum: [completed]
+        fileName:
+          type: string
+        size:
+          type: integer
+          format: int64
+        sha256:
+          type: string
+          pattern: '^[a-f0-9]{64}$'
+        file:
+          $ref: '#/components/schemas/PublishedFile'
+    UploadStatusResponse:
+      type: object
+      additionalProperties: false
+      required: [uploadId, status, fileName, size, sha256, chunkSize, chunkCount, received]
+      properties:
+        uploadId:
+          type: string
+          pattern: '^[a-f0-9]{32}$'
+        status:
+          type: string
+          enum: [uploading, merging, failed, completed]
+        fileName:
+          type: string
+        size:
+          type: integer
+          format: int64
+        sha256:
+          type: string
+          pattern: '^[a-f0-9]{64}$'
+        chunkSize:
+          type: integer
+          enum: [5242880]
+        chunkCount:
+          type: integer
+          minimum: 1
+          maximum: 1024
+        received:
+          type: array
+          description: completed 时可以为空。客户端以 status 为准，不再上传分片。
+          items:
+            type: integer
+            minimum: 0
+            maximum: 1023
+        file:
+          $ref: '#/components/schemas/PublishedFile'
+    ChunkResponse:
+      type: object
+      additionalProperties: false
+      required: [uploadId, index, duplicate]
+      properties:
+        uploadId:
+          type: string
+          pattern: '^[a-f0-9]{32}$'
+        index:
+          type: integer
+          minimum: 0
+          maximum: 1023
+        duplicate:
+          type: boolean
+    CompleteResponse:
+      type: object
+      additionalProperties: false
+      required: [status, file]
+      properties:
+        status:
+          type: string
+          enum: [completed]
+        file:
+          $ref: '#/components/schemas/PublishedFile'
+    PublishedFile:
+      type: object
+      additionalProperties: false
+      required: [id, fileName, size, sha256]
+      properties:
+        id:
+          type: string
+          description: "形式为 {sha256}_{size}，用于下载路径。"
+        fileName:
+          type: string
+        size:
+          type: integer
+          format: int64
+        sha256:
+          type: string
+          pattern: '^[a-f0-9]{64}$'
+    DebugSettings:
+      type: object
+      additionalProperties: false
+      required: [failureRate, slow]
+      properties:
+        failureRate:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: 每个未强制失败的分片尝试被注入失败的百分比。
+        slow:
+          type: boolean
+    ResetRequest:
+      type: object
+      additionalProperties: false
+      required: [confirm]
+      properties:
+        confirm:
+          type: boolean
+          description: 必须为 true。false 按错误请求拒绝，不删除数据。
+    ErrorResponse:
+      type: object
+      additionalProperties: false
+      description: |
+        客户端按 code 处理，不解析 message 做分支。
+        停止自动重试：empty_file、file_too_large、invalid_identity、invalid_chunk、body_too_large、chunk_conflict、verification_failed、invalid_debug_setting、file_not_found。
+        upload_not_found：结束当前 uploadId。若文件仍被选中，重新初始化一次，不循环。
+        upload_closed 或 incomplete：查询一次状态，只上传仍缺失的分片；merging 与 completed 不再上传。
+        too_many_requests 与 injected_failure：在剩余自动重试次数内重试。429 不早于 Retry-After。
+        insufficient_storage 与 busy：不紧循环。busy 丢弃本次临时写入；用户可稍后手动继续。
+        internal_error：分片先查询一次，未确认才可重试；完成请求改为状态查询，不连续调用 complete。
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum:
+                - empty_file
+                - file_too_large
+                - invalid_identity
+                - invalid_chunk
+                - upload_not_found
+                - chunk_conflict
+                - upload_closed
+                - incomplete
+                - body_too_large
+                - too_many_requests
+                - injected_failure
+                - insufficient_storage
+                - verification_failed
+                - file_not_found
+                - busy
+                - invalid_debug_setting
+                - internal_error
+            message:
+              type: string
+              description: 给人阅读的简短说明，不包含堆栈、绝对存储路径或文件正文。
