@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>大文件断点续传</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <main>
+      <h1>大文件断点续传</h1>
+      <p>
+        <input id="file" type="file" />
+        <button id="start" type="button">开始</button>
+        <button id="pause" type="button">暂停</button>
+        <button id="resume" type="button">继续</button>
+      </p>
+      <p>
+        <label>并发 <input id="concurrency" type="number" min="1" max="6" value="3" /></label>
+      </p>
+      <p id="phase">请选择文件</p>
+      <p id="progress"></p>
+      <ul id="chunks"></ul>
+      <fieldset>
+        <legend>调试</legend>
+        <label>分片失败率 <input id="failure" type="range" min="0" max="100" value="0" /></label>
+        <span id="failure-value">0%</span>
+        <label><input id="slow" type="checkbox" /> 限速</label>
+        <button id="reset" type="button">清空服务端文件</button>
+      </fieldset>
+      <p><a id="download" hidden>下载</a></p>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
